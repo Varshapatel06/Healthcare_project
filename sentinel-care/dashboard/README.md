@@ -1,15 +1,16 @@
-# Dashboard (M4)
+# React + Vite
 
-Owner: M4. React (or Streamlit). Lives entirely in this folder.
+This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
-Data from the engine (`http://127.0.0.1:8000`, CORS is open):
-- WebSocket `ws://127.0.0.1:8000/ws`: one result message per patient every second
-  (format: `EXAMPLE_RESULT` in `shared/contract.py`)
-- `POST /baseline` `{"patient_id","seconds"}`
-- `POST /feedback` `{"patient_id","feedback"}`: confirmed | comfortable | other_reason | needs_assessment
-- `GET /history/{patient_id}`: alerts + last 10 min of scores for the timeline
-- `GET /patients`
+Currently, two official plugins are available:
 
-Live test data without camera/mic: `python run_all.py --sim` (type `P2 distress`, `P2 calm` ...)
-or `python run_all.py --sim-auto` (plays the whole demo story).
-Full API: see the main README.
+- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+
+## React Compiler
+
+The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+
+## Expanding the Oxlint configuration
+
+If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
