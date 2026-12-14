@@ -1,0 +1,21 @@
+# Sentinel Care - Python 3.11 on every laptop.
+# Once everything works on the demo laptop, run:  pip freeze > requirements-lock.txt
+# and have everyone install from that file, so all laptops match exactly.
+
+# Engine (M3)
+fastapi>=0.110
+uvicorn[standard]>=0.29
+numpy>=1.26,<2          # mediapipe 0.10.x needs numpy below 2
+requests>=2.31
+
+# Vision (M1)
+opencv-python>=4.9
+mediapipe>=0.10.14
+
+# Audio (M2)
+sounddevice>=0.4.6
+librosa>=0.10.1
+
+# Optional (M2): YAMNet moan detection - install only if used
+# tensorflow>=2.15
+# tensorflow-hub>=0.16

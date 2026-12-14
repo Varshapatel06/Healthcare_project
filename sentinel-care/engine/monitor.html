@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sentinel Care - engine monitor</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; background: #f6f6f4; color: #1d1d1b; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.note { margin: 0 0 20px; color: #666; font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+  .card { background: #fff; border-radius: 10px; padding: 16px; border: 3px solid #ccc; }
+  .card.normal { border-color: #2e8b57; } .card.watch { border-color: #d98e04; }
+  .card.alert { border-color: #c62828; } .card.no_baseline { border-color: #999; }
+  .lvl { font-weight: 700; font-size: 22px; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 14px; }
+  td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid #eee; }
+  ul { margin: 6px 0; padding-left: 18px; font-size: 14px; }
+  button { margin: 3px 3px 0 0; padding: 6px 10px; font-size: 13px; cursor: pointer; }
+  .small { font-size: 12px; color: #666; }
+  #status { font-size: 13px; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<h1>Sentinel Care: engine monitor</h1>
+<p class="note">A testing page for M3. The caregiver dashboard is M4's.</p>
+<div id="status">connecting...</div>
+<div class="grid" id="grid"></div>
+<script>
+const base = location.origin;
+const cards = {};
+const LABEL = {no_baseline: "NEEDS BASELINE", normal: "NORMAL", watch: "WATCH", alert: "ALERT"};
+
+function post(path, body) {
+  return fetch(base + path, {method: "POST", headers: {"Content-Type": "application/json"},
+                             body: JSON.stringify(body)}).then(r => r.json()).catch(e => console.log(e));
+}
+
+function render(r) {
+  let el = cards[r.patient_id];
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "card";
+    document.getElementById("grid").appendChild(el);
+    cards[r.patient_id] = el;
+  }
+  el.className = "card " + r.level;
+  const rows = ["face", "movement", "voice"].map(m => {
+    const s = r.scores[m];
+    const shown = s === null ? "unavailable (" + r.quality[m] + ")" : s.toFixed(2);
+    return `<tr><td>${m}</td><td>${shown}</td><td>${r.thresholds[m].toFixed(2)}</td></tr>`;
+  }).join("");
+  const b = r.baseline;
+  const base_txt = b.status === "recording" ? `recording: ${b.seconds_left} s left` : b.status;
+  el.innerHTML = `
+    <div class="lvl">${r.bed} · ${r.patient_id} · ${LABEL[r.level] || r.level}</div>
+    <div class="small">baseline: ${base_txt}${r.sustained_s ? " · sustained " + r.sustained_s + " s" : ""}</div>
+    <table><tr><th>signal</th><th>score (z)</th><th>threshold</th></tr>${rows}</table>
+    ${r.reasons.length ? "<ul>" + r.reasons.map(x => "<li>" + x + "</li>").join("") + "</ul>" : ""}
+    ${r.label ? `<div class="small"><b>${r.label}</b><br>${r.action}</div>` : ""}
+    <div>
+      <button onclick="post('/baseline',{patient_id:'${r.patient_id}',seconds:60})">Baseline 60 s</button>
+      <button onclick="post('/baseline',{patient_id:'${r.patient_id}',seconds:20})">Baseline 20 s</button>
+      <button onclick="post('/reset_thresholds',{patient_id:'${r.patient_id}'})">Reset thresholds</button>
+    </div>
+    <div>
+      <button onclick="post('/feedback',{patient_id:'${r.patient_id}',feedback:'confirmed'})">Discomfort confirmed</button>
+      <button onclick="post('/feedback',{patient_id:'${r.patient_id}',feedback:'comfortable'})">Comfortable</button>
+      <button onclick="post('/feedback',{patient_id:'${r.patient_id}',feedback:'other_reason'})">Other reason</button>
+      <button onclick="post('/feedback',{patient_id:'${r.patient_id}',feedback:'needs_assessment'})">Needs assessment</button>
+    </div>`;
+}
+
+function connect() {
+  const ws = new WebSocket(base.replace("http", "ws") + "/ws");
+  ws.onopen = () => document.getElementById("status").textContent = "live";
+  ws.onmessage = e => render(JSON.parse(e.data));
+  ws.onclose = () => {
+    document.getElementById("status").textContent = "disconnected - retrying...";
+    setTimeout(connect, 1500);
+  };
+}
+connect();
+</script>
+</body>
+</html>
