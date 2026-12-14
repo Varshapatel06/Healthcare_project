@@ -1,27 +1,20 @@
-#!/usr/bin/env python3
 """
-Sentinel Care - Vision module (M1).
+Sentinel Care · M1 Vision module
 
-Watches a patient through the webcam (or a video file), and every second sends
-two messages to the engine:
-  face:     grimace, brow, eye_squeeze, mouth_stretch      (0..1, averaged over the second)
-  movement: motion_energy, hand_motion, head_motion        (shoulder-widths travelled per second)
+Watches the patient through a webcam (or a video file) and sends the engine
+2 messages every second: one "face" and one "movement".
 
-It never sends fake zeros: when it cannot see, the message carries a quality
-flag (no_face / no_body / low_light) and no feature values.
+  python vision/run_vision.py                          # webcam 0, patient P1
+  python vision/run_vision.py --patient P2 --camera 1  # second bed
+  python vision/run_vision.py --video demo_clips/p1_calm.mp4   # backup demo (loops)
+  python vision/run_vision.py --log calm_p1.csv        # save numbers, print calm ranges on exit
 
-Examples:
-  python vision/run_vision.py --patient P1
-  python vision/run_vision.py --patient P2 --camera 1
-  python vision/run_vision.py --patient P2 --video demo_clips/p2_distress.mp4 --loop
-  python vision/run_vision.py --print --no-send          (test without the engine)
-Press q in the preview window to quit.
+Keys in the preview window:  q = quit,  m = mirror on/off
 """
-
 from __future__ import annotations
 
 import argparse
-import json
+import csv
 import os
 import sys
 import time
@@ -32,349 +25,321 @@ import numpy as np
 import requests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "shared"))
-from contract import make_feature_message, ENGINE_URL, INGEST_PATH  # noqa: E402
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
 
-# ---------------------------------------------------------------------------
-# Models (downloaded once into vision/models/)
-# ---------------------------------------------------------------------------
-MODEL_DIR = os.path.join(HERE, "models")
+from features import (FACE_FEATURES, MOVE_FEATURES, MotionTracker,  # noqa: E402
+                      SecondAggregator, face_features)
+
+# ---------------------------------------------------------------- contract (S4, frozen, from M3)
+try:
+    from shared.contract import ENGINE_URL, INGEST_PATH, make_feature_message
+    CONTRACT = "shared/contract.py"
+except ImportError:
+    # Temporary stand-in until M3's shared/contract.py exists. Delete once it does.
+    ENGINE_URL, INGEST_PATH = "http://127.0.0.1:8000", "/ingest"
+
+    def make_feature_message(patient_id, modality, features, quality, timestamp=None):
+        return {"type": "feature", "patient_id": patient_id, "modality": modality,
+                "timestamp": timestamp if timestamp is not None else time.time(),
+                "features": features, "quality": quality}
+    CONTRACT = "built-in stand-in (shared/contract.py not found)"
+
+
+def build_message(patient, modality, feats, quality, ts):
+    """The ONLY place that calls the contract. If M3's make_feature_message has a
+    different signature, change just this function."""
+    if feats is None:
+        # Can't see -> send NO numbers (empty features) and let quality say why.
+        # Never zeros: zero would mean "calm". contract.check_feature_message accepts {},
+        # and the engine treats quality not in AVAILABLE_QUALITY as unavailable.
+        feats = {}
+    else:
+        feats = {k: round(float(v), 4) for k, v in feats.items()}
+    return make_feature_message(patient_id=patient, modality=modality,
+                                features=feats, quality=quality, timestamp=ts)
+
+
+# ---------------------------------------------------------------- models (V14)
 MODELS = {
-    "face": ("face_landmarker.task",
-             "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
-             "face_landmarker/float16/1/face_landmarker.task"),
-    "pose": ("pose_landmarker_lite.task",
-             "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
-             "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"),
+    "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+                            "face_landmarker/float16/1/face_landmarker.task",
+    "pose_landmarker_lite.task": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+                                 "pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
 }
 
-# ---------------------------------------------------------------------------
-# Face: PSPI pain movements -> MediaPipe blendshapes
-# ---------------------------------------------------------------------------
-FACE_GROUPS = {
-    "brow": ("browDownLeft", "browDownRight"),                              # brow lowering
-    "eye_squeeze": ("eyeSquintLeft", "eyeSquintRight",
-                    "eyeBlinkLeft", "eyeBlinkRight"),                       # eyes tightening/closing
-    "mouth_stretch": ("mouthStretchLeft", "mouthStretchRight",
-                      "mouthUpperUpLeft", "mouthUpperUpRight"),             # mouth stretch, upper lip raise
-    "cheek": ("cheekSquintLeft", "cheekSquintRight"),                       # cheek raising
-    "nose": ("noseSneerLeft", "noseSneerRight"),                            # nose wrinkling
-}
 
-# ---------------------------------------------------------------------------
-# Body: MediaPipe Pose landmark numbers
-# ---------------------------------------------------------------------------
-NOSE, LEFT_EAR, RIGHT_EAR = 0, 7, 8
-LEFT_SHOULDER, RIGHT_SHOULDER = 11, 12
-HAND_POINTS = (15, 16, 17, 18, 19, 20, 21, 22)      # wrists, pinkies, index fingers, thumbs
-HEAD_POINTS = (NOSE, LEFT_EAR, RIGHT_EAR)
-BODY_POINTS = tuple(range(25))                      # head, arms, torso, hips (legs are often under a blanket)
-VISIBLE = 0.5                                       # landmark visibility needed to use a point
-
-LOW_LIGHT_LEVEL = 40        # mean grey value 0..255 below this = too dark
-MIN_SEEN_FRACTION = 0.5     # face/body must be found in at least half the frames of the second
-
-
-# ===========================================================================
-# Pure feature functions (easy to test without a camera)
-# ===========================================================================
-def face_features(blendshapes: dict) -> dict:
-    """blendshapes = {name: score 0..1} for ONE frame -> the 4 face features."""
-    def avg(names):
-        return float(np.mean([blendshapes.get(n, 0.0) for n in names]))
-    g = {k: avg(v) for k, v in FACE_GROUPS.items()}
-    grimace = float(np.mean([g["brow"], g["eye_squeeze"], g["mouth_stretch"], g["cheek"], g["nose"]]))
-    return {"grimace": grimace, "brow": g["brow"],
-            "eye_squeeze": g["eye_squeeze"], "mouth_stretch": g["mouth_stretch"]}
-
-
-def shoulder_width(points: np.ndarray, vis: np.ndarray) -> float | None:
-    """Distance between the shoulders in pixels, or None if a shoulder is not visible."""
-    if vis[LEFT_SHOULDER] < VISIBLE or vis[RIGHT_SHOULDER] < VISIBLE:
-        return None
-    return float(np.linalg.norm(points[LEFT_SHOULDER] - points[RIGHT_SHOULDER]))
-
-
-def group_motion(prev: np.ndarray, cur: np.ndarray, prev_vis: np.ndarray, cur_vis: np.ndarray,
-                 idx: tuple, scale: float) -> float | None:
-    """Average distance moved by the points in idx between two frames, in shoulder widths."""
-    ids = [i for i in idx if prev_vis[i] >= VISIBLE and cur_vis[i] >= VISIBLE]
-    if not ids:
-        return None
-    d = np.linalg.norm(cur[ids] - prev[ids], axis=1)
-    return float(np.mean(d) / scale)
-
-
-class SecondWindow:
-    """Collects one second of frames and turns them into the two messages."""
-
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self.frames = 0
-        self.face_frames = 0
-        self.pose_frames = 0
-        self.brightness = []
-        self.face = []                                    # list of per-frame face feature dicts
-        self.motion = {"motion_energy": [], "hand_motion": [], "head_motion": []}
-        self.motion_pairs = 0                             # frame pairs where motion was measured
-
-    def add(self, brightness: float, face: dict | None, motion: dict | None, pose_seen: bool):
-        self.frames += 1
-        self.brightness.append(brightness)
-        if face is not None:
-            self.face_frames += 1
-            self.face.append(face)
-        if pose_seen:
-            self.pose_frames += 1
-        if motion is not None:
-            self.motion_pairs += 1
-            for k, v in motion.items():
-                if v is not None:
-                    self.motion[k].append(v)
-
-    def build(self, patient: str, now: float) -> tuple[dict, dict]:
-        dark = self.frames > 0 and float(np.mean(self.brightness)) < LOW_LIGHT_LEVEL
-
-        # ---- face ----
-        if self.frames == 0 or dark:
-            fq, ff = ("low_light" if dark else "no_face"), {}
-        elif self.face_frames < MIN_SEEN_FRACTION * self.frames:
-            fq, ff = "no_face", {}
-        else:
-            fq = "ok"
-            ff = {k: round(float(np.mean([f[k] for f in self.face])), 4) for k in self.face[0]}
-
-        # ---- movement ----
-        if self.frames == 0 or dark:
-            mq, mf = ("low_light" if dark else "no_body"), {}
-        elif self.pose_frames < MIN_SEEN_FRACTION * self.frames or not self.motion["motion_energy"]:
-            mq, mf = "no_body", {}
-        else:
-            mq = "ok"
-            # Sum of per-frame movement = distance travelled this second. Scale up for
-            # frames where the body was lost, so the value does not depend on fps.
-            pairs_possible = max(self.frames - 1, 1)
-            fill = pairs_possible / max(self.motion_pairs, 1)
-            mf = {}
-            for k, vals in self.motion.items():
-                mf[k] = round(float(np.sum(vals)) * fill, 4) if vals else 0.0
-        face_msg = make_feature_message(patient, "face", ff, quality=fq, timestamp=now)
-        move_msg = make_feature_message(patient, "movement", mf, quality=mq, timestamp=now)
-        return face_msg, move_msg
-
-
-# ===========================================================================
-# MediaPipe setup
-# ===========================================================================
-def ensure_models() -> dict:
-    os.makedirs(MODEL_DIR, exist_ok=True)
+def ensure_models():
+    d = os.path.join(HERE, "models")
+    os.makedirs(d, exist_ok=True)
     paths = {}
-    for key, (fname, url) in MODELS.items():
-        path = os.path.join(MODEL_DIR, fname)
-        if not os.path.exists(path):
-            print(f"[vision] downloading {fname} ...")
-            urllib.request.urlretrieve(url, path)
-        paths[key] = path
+    for name, url in MODELS.items():
+        p = os.path.join(d, name)
+        if not os.path.exists(p) or os.path.getsize(p) < 1000:
+            print(f"[vision] downloading {name} ...", flush=True)
+            tmp = p + ".part"
+            urllib.request.urlretrieve(url, tmp)
+            os.replace(tmp, p)
+        paths[name] = p
     return paths
 
 
-def make_detectors(paths: dict):
+def load_landmarkers(paths):
     import mediapipe as mp
-    from mediapipe.tasks import python as mp_python
-    from mediapipe.tasks.python import vision as mp_vision
+    from mediapipe.tasks.python import BaseOptions, vision
 
-    face = mp_vision.FaceLandmarker.create_from_options(mp_vision.FaceLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=paths["face"]),
-        running_mode=mp_vision.RunningMode.VIDEO,
-        num_faces=1,
-        output_face_blendshapes=True,
-    ))
-    pose = mp_vision.PoseLandmarker.create_from_options(mp_vision.PoseLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=paths["pose"]),
-        running_mode=mp_vision.RunningMode.VIDEO,
-        num_poses=1,
-    ))
+    face = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=paths["face_landmarker.task"]),
+        running_mode=vision.RunningMode.VIDEO, num_faces=1,
+        output_face_blendshapes=True))                                            # V5
+    pose = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=paths["pose_landmarker_lite.task"]),
+        running_mode=vision.RunningMode.VIDEO, num_poses=1))                     # V7
     return mp, face, pose
 
 
-# ===========================================================================
-# Sending
-# ===========================================================================
+# ---------------------------------------------------------------- sending (V12)
 class Sender:
-    def __init__(self, enabled: bool, show: bool):
-        self.enabled, self.show = enabled, show
-        self.session = requests.Session()
-        self.last_warning = 0.0
+    def __init__(self, url, enabled=True):
+        self.url, self.enabled = url, enabled
+        self.ok = None          # last result, for the preview
+        self.warned = False
 
-    def send(self, msg: dict):
-        if self.show:
-            print(json.dumps(msg))
+    def post(self, msg):
         if not self.enabled:
             return
         try:
-            self.session.post(ENGINE_URL + INGEST_PATH, json=msg, timeout=0.5)
-        except requests.exceptions.RequestException:
-            if time.time() - self.last_warning > 10:        # engine not running yet: warn, keep going
-                print(f"[vision] engine not reachable at {ENGINE_URL} - still running")
-                self.last_warning = time.time()
+            r = requests.post(self.url, json=msg, timeout=0.5)
+            self.ok = r.status_code < 300
+            if not self.ok and not self.warned:
+                print(f"[vision] engine refused message ({r.status_code}): {r.text[:200]}", flush=True)
+                self.warned = True
+        except Exception:
+            if self.ok is not False and not self.warned:
+                print(f"[vision] engine not reachable at {self.url}. Carrying on, will keep trying.", flush=True)
+                self.warned = True
+            self.ok = False
+        else:
+            if self.ok:
+                self.warned = False
 
 
-# ===========================================================================
-# Preview drawing
-# ===========================================================================
-def draw_preview(frame, face_pts, pose_pts, pose_vis, last_face, last_move, patient, fps):
-    h, w = frame.shape[:2]
-    if face_pts is not None:
-        for x, y in face_pts[::4]:                     # every 4th face point is enough to see it
-            cv2.circle(frame, (int(x), int(y)), 1, (80, 220, 255), -1, cv2.LINE_AA)
-    if pose_pts is not None:
-        for i in BODY_POINTS:
-            if pose_vis[i] >= VISIBLE:
-                color = (60, 60, 255) if i in HAND_POINTS else (120, 255, 120)
-                cv2.circle(frame, (int(pose_pts[i][0]), int(pose_pts[i][1])), 4, color, -1, cv2.LINE_AA)
-    cv2.rectangle(frame, (0, 0), (w, 92), (0, 0, 0), -1)
-    lines = [f"{patient}  {fps:4.1f} fps   face: {last_face.get('quality', '-')}   body: {last_move.get('quality', '-')}"]
-    ff, mf = last_face.get("features", {}), last_move.get("features", {})
-    lines.append("grimace %.2f  brow %.2f  eyes %.2f  mouth %.2f" % tuple(
-        ff.get(k, 0) for k in ("grimace", "brow", "eye_squeeze", "mouth_stretch")) if ff else "face: not visible")
-    lines.append("motion %.2f  hands %.2f  head %.2f" % tuple(
-        mf.get(k, 0) for k in ("motion_energy", "hand_motion", "head_motion")) if mf else "body: not visible")
-    for i, t in enumerate(lines):
-        cv2.putText(frame, t, (10, 24 + i * 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+# ---------------------------------------------------------------- preview (V13)
+POSE_LINES = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (23, 24),
+              (15, 17), (15, 19), (16, 18), (16, 20), (0, 7), (0, 8)]
+FACE_DOTS = [70, 63, 105, 66, 107, 336, 296, 334, 293, 300,      # brows
+             33, 159, 133, 145, 362, 386, 263, 374,              # eyes
+             61, 291, 0, 17, 13, 14, 1, 4, 98, 327]              # mouth + nose
+ORANGE, CREAM, GREY, RED, GREEN = (31, 90, 255), (232, 239, 242), (130, 130, 130), (60, 60, 230), (120, 200, 90)
 
 
-# ===========================================================================
-# Main loop
-# ===========================================================================
-def open_source(args):
-    if args.video:
-        cap = cv2.VideoCapture(args.video)
-        if not cap.isOpened():
-            sys.exit(f"[vision] cannot open video {args.video}")
-        return cap, (cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY     # DSHOW opens faster on Windows
-    cap = cv2.VideoCapture(args.camera, backend)
-    if not cap.isOpened():
-        sys.exit(f"[vision] cannot open camera {args.camera} (try --camera 1)")
-    return cap, None
+def draw_preview(img, face_lm, pose_pts, last, sender, patient, fps, mirror):
+    h, w = img.shape[:2]
+    if pose_pts:
+        for a, b in POSE_LINES:
+            pa, pb = pose_pts[a], pose_pts[b]
+            if pa[2] > .5 and pb[2] > .5:
+                cv2.line(img, (int(pa[0]*w), int(pa[1]*h)), (int(pb[0]*w), int(pb[1]*h)), CREAM, 2, cv2.LINE_AA)
+        for i in (15, 16, 0):
+            p = pose_pts[i]
+            if p[2] > .5:
+                cv2.circle(img, (int(p[0]*w), int(p[1]*h)), 5, ORANGE, -1, cv2.LINE_AA)
+    if face_lm:
+        for i in FACE_DOTS:
+            p = face_lm[i]
+            cv2.circle(img, (int(p.x*w), int(p.y*h)), 2, ORANGE, -1, cv2.LINE_AA)
+    if mirror:
+        img = cv2.flip(img, 1)
+
+    # side panel with live numbers
+    panel = np.full((h, 300, 3), 22, np.uint8)
+    y = 30
+
+    def put(text, color=CREAM, scale=.55, bold=1):
+        nonlocal y
+        cv2.putText(panel, text, (16, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, bold, cv2.LINE_AA)
+        y += int(28 * scale / .55)
+
+    def bar(name, v, vmax):
+        nonlocal y
+        cv2.putText(panel, name, (16, y), cv2.FONT_HERSHEY_SIMPLEX, .45, GREY, 1, cv2.LINE_AA)
+        txt = "--" if v is None else f"{v:.3f}"
+        cv2.putText(panel, txt, (220, y), cv2.FONT_HERSHEY_SIMPLEX, .45, CREAM, 1, cv2.LINE_AA)
+        y += 8
+        cv2.rectangle(panel, (16, y), (284, y + 6), (50, 50, 50), -1)
+        if v is not None:
+            cv2.rectangle(panel, (16, y), (16 + int(268 * min(v / vmax, 1)), y + 6), ORANGE, -1)
+        y += 22
+
+    put(f"SENTINEL CARE  {patient}", ORANGE, .6, 2)
+    eng = "engine off" if not sender.enabled else ("engine connected" if sender.ok else "engine not reachable")
+    put(f"{fps:4.1f} fps  |  {eng}", GREEN if sender.ok else GREY, .45)
+    y += 6
+    (ff, fq), (mf, mq) = last
+    put(f"FACE  [{fq}]", GREEN if fq == "ok" else RED, .55, 2)
+    for k in FACE_FEATURES:
+        bar(k, None if ff is None else ff[k], 1.0)
+    y += 6
+    put(f"MOVEMENT  [{mq}]", GREEN if mq == "ok" else RED, .55, 2)
+    for k in MOVE_FEATURES:
+        bar(k, None if mf is None else mf[k], 2.0)
+    return np.hstack([img, panel])
 
 
+# ---------------------------------------------------------------- calm-range log (testing step)
+class Logger:
+    def __init__(self, path):
+        self.path = path
+        self.rows = []
+        self.f = open(path, "w", newline="")
+        self.w = csv.writer(self.f)
+        self.w.writerow(["time", "face_quality", *FACE_FEATURES, "move_quality", *MOVE_FEATURES])
+
+    def add(self, ts, ff, fq, mf, mq):
+        row = [round(ts, 2), fq, *[None if ff is None else round(ff[k], 4) for k in FACE_FEATURES],
+               mq, *[None if mf is None else round(mf[k], 4) for k in MOVE_FEATURES]]
+        self.w.writerow(row)
+        self.f.flush()
+        self.rows.append((ff, mf))
+
+    def summary(self):
+        self.f.close()
+        print(f"\n[vision] saved {len(self.rows)} seconds to {self.path}")
+        print(f"{'feature':15s} {'n':>5s} {'min':>8s} {'mean':>8s} {'p95':>8s} {'max':>8s}")
+        for group, names in ((0, FACE_FEATURES), (1, MOVE_FEATURES)):
+            for k in names:
+                v = np.array([r[group][k] for r in self.rows if r[group] is not None])
+                if len(v):
+                    print(f"{k:15s} {len(v):5d} {v.min():8.3f} {v.mean():8.3f} "
+                          f"{np.percentile(v, 95):8.3f} {v.max():8.3f}")
+                else:
+                    print(f"{k:15s}     0  (never seen)")
+
+
+# ---------------------------------------------------------------- main loop
 def main():
-    ap = argparse.ArgumentParser(description="Sentinel Care vision module")
-    ap.add_argument("--patient", default="P1")
-    ap.add_argument("--camera", type=int, default=0, help="webcam number (0, 1, ...)")
-    ap.add_argument("--video", help="use a video file instead of the webcam")
-    ap.add_argument("--loop", action="store_true", help="restart the video when it ends")
-    ap.add_argument("--width", type=int, default=640, help="resize frames to this width")
-    ap.add_argument("--no-preview", action="store_true")
-    ap.add_argument("--print", action="store_true", help="print every message")
-    ap.add_argument("--no-send", action="store_true", help="do not send to the engine")
+    ap = argparse.ArgumentParser(description="Sentinel Care vision module (M1)")
+    ap.add_argument("--patient", default="P1", help="patient id, e.g. P1 or P2 (V3)")
+    ap.add_argument("--camera", type=int, default=0, help="webcam index (V1)")
+    ap.add_argument("--video", help="video file instead of webcam; plays at real speed and loops (V2)")
+    ap.add_argument("--width", type=int, default=640, help="resize frames to this width (V4)")
+    ap.add_argument("--engine", default=None, help="override ENGINE_URL, e.g. http://192.168.1.5:8000")
+    ap.add_argument("--no-send", action="store_true", help="don't POST, just compute + show")
+    ap.add_argument("--no-preview", action="store_true", help="no window (headless)")
+    ap.add_argument("--mirror", action="store_true", help="mirror the preview (selfie view)")
+    ap.add_argument("--print", action="store_true", help="print both messages every second")
+    ap.add_argument("--log", help="save per-second numbers to CSV and print calm ranges on exit")
     args = ap.parse_args()
 
-    mp, face_det, pose_det = make_detectors(ensure_models())
-    cap, video_fps = open_source(args)
-    sender = Sender(enabled=not args.no_send, show=args.print)
-    window = SecondWindow()
-    window_start = time.time()
-    last_ts_ms = 0
-    prev_pose = prev_vis = None
-    scale_hist = []                       # recent shoulder widths, for a steady scale
-    last_face_msg, last_move_msg = {}, {}
-    fps, fps_t, fps_n = 0.0, time.time(), 0
-    video_t0, video_frame = time.time(), 0
-    print(f"[vision] running for {args.patient}. Press q in the window to quit.")
+    url = (args.engine or ENGINE_URL).rstrip("/") + INGEST_PATH
+    print(f"[vision] patient={args.patient}  source={'video ' + args.video if args.video else 'camera ' + str(args.camera)}")
+    print(f"[vision] contract: {CONTRACT}")
+    print(f"[vision] sending to {url}" + ("  (disabled)" if args.no_send else ""))
+
+    mp, face_lmk, pose_lmk = load_landmarkers(ensure_models())
+    cap = cv2.VideoCapture(args.video if args.video else args.camera)
+    if not cap.isOpened():
+        sys.exit(f"[vision] could not open {'video ' + args.video if args.video else 'camera ' + str(args.camera)}")
+    if not args.video:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    vid_fps = cap.get(cv2.CAP_PROP_FPS) if args.video else 0
+    vid_fps = vid_fps if 1 < vid_fps < 120 else 25
+
+    sender = Sender(url, enabled=not args.no_send)
+    logger = Logger(args.log) if args.log else None
+    tracker, agg = MotionTracker(), SecondAggregator()
+    last = ((None, "no_face"), (None, "no_body"))
+    t_start = time.monotonic()
+    sec_end = t_start + 1.0
+    last_ts_ms = -1
+    fps, fps_n, fps_t = 0.0, 0, t_start
+    frame_i = 0
 
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
-                if args.video and args.loop:
+                if args.video:                          # loop the backup clip (V2)
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    video_t0, video_frame = time.time(), 0
+                    tracker.reset()
                     continue
-                print("[vision] no more frames")
-                break
+                print("[vision] camera frame failed, retrying ...", flush=True)
+                time.sleep(0.2)
+                continue
+            frame_i += 1
+            now = time.monotonic()
+            if args.video:                              # play at real speed
+                due = t_start + frame_i / vid_fps
+                if due > now:
+                    time.sleep(due - now)
+                    now = time.monotonic()
 
-            # play video files at real speed, so 1 second of video = 1 second of messages
-            if video_fps:
-                video_frame += 1
-                wait = video_t0 + video_frame / video_fps - time.time()
-                if wait > 0:
-                    time.sleep(wait)
-
-            h, w = frame.shape[:2]
+            h, w = frame.shape[:2]                      # V4 resize
             if w != args.width:
-                frame = cv2.resize(frame, (args.width, int(h * args.width / w)))
-                h, w = frame.shape[:2]
-            grey = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            brightness = float(grey.mean())
+                frame = cv2.resize(frame, (args.width, int(h * args.width / w)), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            brightness = float(gray.mean())             # V11 low_light
 
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            ts_ms = max(int(time.monotonic() * 1000), last_ts_ms + 1)     # must always increase
+            img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts_ms = max(int((now - t_start) * 1000), last_ts_ms + 1)   # must strictly increase
             last_ts_ms = ts_ms
-            face_res = face_det.detect_for_video(image, ts_ms)
-            pose_res = pose_det.detect_for_video(image, ts_ms)
 
-            # ---- face ----
-            face = face_pts = None
-            if face_res.face_blendshapes:
-                bs = {c.category_name: c.score for c in face_res.face_blendshapes[0]}
-                face = face_features(bs)
-                face_pts = np.array([(p.x * w, p.y * h) for p in face_res.face_landmarks[0]])
+            fr = face_lmk.detect_for_video(img, ts_ms)
+            ff, face_lm = None, None
+            if fr.face_blendshapes:
+                ff = face_features({c.category_name: c.score for c in fr.face_blendshapes[0]})
+                face_lm = fr.face_landmarks[0]
 
-            # ---- body ----
-            motion = None
-            pose_pts = pose_vis = None
-            if pose_res.pose_landmarks:
-                lm = pose_res.pose_landmarks[0]
-                pose_pts = np.array([(p.x * w, p.y * h) for p in lm])
-                pose_vis = np.array([p.visibility for p in lm])
-                sw = shoulder_width(pose_pts, pose_vis)
-                if sw and sw > 0.05 * w:
-                    scale_hist = (scale_hist + [sw])[-30:]
-                if prev_pose is not None and scale_hist:
-                    scale = float(np.median(scale_hist))
-                    motion = {
-                        "motion_energy": group_motion(prev_pose, pose_pts, prev_vis, pose_vis, BODY_POINTS, scale),
-                        "hand_motion": group_motion(prev_pose, pose_pts, prev_vis, pose_vis, HAND_POINTS, scale),
-                        "head_motion": group_motion(prev_pose, pose_pts, prev_vis, pose_vis, HEAD_POINTS, scale),
-                    }
-                    if motion["motion_energy"] is None:
-                        motion = None
-                prev_pose, prev_vis = pose_pts, pose_vis
+            pr = pose_lmk.detect_for_video(img, ts_ms)
+            pose_pts, mv = None, None
+            if pr.pose_landmarks:
+                pose_pts = [(p.x, p.y, p.visibility if p.visibility is not None else 1.0)
+                            for p in pr.pose_landmarks[0]]
+                mv = tracker.update(pose_pts, now)
             else:
-                prev_pose = prev_vis = None         # body lost: do not count the jump when it comes back
+                tracker.reset()
 
-            window.add(brightness, face, motion, pose_res.pose_landmarks != [])
+            agg.add(brightness, ff, pose_pts is not None, mv)
 
-            # ---- every second: build + send ----
-            now = time.time()
-            if now - window_start >= 1.0:
-                last_face_msg, last_move_msg = window.build(args.patient, now)
-                sender.send(last_face_msg)
-                sender.send(last_move_msg)
-                window.reset()
-                window_start = now
+            if now >= sec_end:                          # V10: once per second
+                ts = time.time()
+                last = agg.flush()
+                (f_feats, fq), (m_feats, mq) = last
+                fmsg = build_message(args.patient, "face", f_feats, fq, ts)
+                mmsg = build_message(args.patient, "movement", m_feats, mq, ts)
+                sender.post(fmsg)
+                sender.post(mmsg)
+                if args.print:
+                    print(fmsg, "\n", mmsg, flush=True)
+                if logger:
+                    logger.add(ts, f_feats, fq, m_feats, mq)
+                sec_end += 1.0
+                if sec_end < now:                       # fell behind (slow laptop): resync
+                    sec_end = now + 1.0
 
-            # ---- preview ----
             fps_n += 1
             if now - fps_t >= 1.0:
-                fps, fps_t, fps_n = fps_n / (now - fps_t), now, 0
+                fps, fps_n, fps_t = fps_n / (now - fps_t), 0, now
+
             if not args.no_preview:
-                draw_preview(frame, face_pts, pose_pts, pose_vis, last_face_msg, last_move_msg, args.patient, fps)
-                cv2.imshow(f"Sentinel Care vision - {args.patient}", frame)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
+                view = draw_preview(frame.copy(), face_lm, pose_pts, last, sender,
+                                    args.patient, fps, args.mirror)
+                cv2.imshow(f"Sentinel Care · vision · {args.patient}", view)
+                k = cv2.waitKey(1) & 0xFF
+                if k == ord("q"):
                     break
+                if k == ord("m"):
+                    args.mirror = not args.mirror
     except KeyboardInterrupt:
         pass
     finally:
         cap.release()
         cv2.destroyAllWindows()
-        face_det.close()
-        pose_det.close()
+        if logger:
+            logger.summary()
 
 
 if __name__ == "__main__":
